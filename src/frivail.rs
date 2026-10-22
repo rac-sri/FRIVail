@@ -397,9 +397,12 @@ where
     /// * `fri_params` - FRI protocol parameters
     /// * `ntt` - Number Theoretic Transform instance
     /// * `extra_index` - Optional index for extra query verification
+    /// * `extra_value` - Optional sampled codeword value expected at `extra_index`
     /// * `terminate_codeword` - Optional terminal codeword for verification
     /// * `layers` - Optional Merkle tree layers for verification
     /// * `extra_transcript` - Optional extra transcript for query verification
+    ///
+    /// The extra query arguments must be all `Some` or all `None`.
     ///
     /// # Returns
     /// Ok(()) if verification succeeds
@@ -414,6 +417,7 @@ where
         fri_params: &FRIParams<P::Scalar>,
         ntt: &NTT,
         extra_index: Option<usize>,
+        extra_value: Option<P::Scalar>,
         terminate_codeword: Option<&[P::Scalar]>,
         layers: Option<&[Vec<digest::Output<StdDigest>>]>,
         extra_transcript: Option<&mut VerifierTranscript<StdChallenger>>,
@@ -443,30 +447,63 @@ where
         // Get the verifier from arena (demonstrates the verifier_with_arena pattern)
         let verifier = verifier_with_arena.verifier();
 
-        // If extra parameters provided, perform extra query verification
-        if let (Some(idx), Some(codeword), Some(layers), Some(extra_transcript)) =
-            (extra_index, terminate_codeword, layers, extra_transcript)
-        {
-            // Verify layers match commitments using vcs_optimal_layers_depths_iter
-            for (commitment, layer_depth, layer) in izip!(
-                std::iter::once(verifier.codeword_commitment).chain(verifier.round_commitments),
-                vcs_optimal_layers_depths_iter(verifier.params, verifier.vcs),
-                layers
-            ) {
-                verifier
-                    .vcs
-                    .verify_layer(commitment, layer_depth, layer)
-                    .map_err(|e| e.to_string())?;
+        // Extra query verification needs every input; a partial set must not silently skip it
+        let (idx, value, codeword, layers, extra_transcript) = match (
+            extra_index,
+            extra_value,
+            terminate_codeword,
+            layers,
+            extra_transcript,
+        ) {
+            (None, None, None, None, None) => return Ok(()),
+            (Some(idx), Some(value), Some(codeword), Some(layers), Some(extra_transcript)) => {
+                (idx, value, codeword, layers, extra_transcript)
             }
+            _ => {
+                return Err(
+                    "extra query requires index, value, terminal codeword, layers and transcript"
+                        .to_string(),
+                );
+            }
+        };
 
-            // Create advice reader from extra transcript for query verification
-            let mut advice = extra_transcript.decommitment();
-
-            // Verify the extra query proof
+        // Verify layers match commitments using vcs_optimal_layers_depths_iter
+        for (commitment, layer_depth, layer) in izip!(
+            std::iter::once(verifier.codeword_commitment).chain(verifier.round_commitments),
+            vcs_optimal_layers_depths_iter(verifier.params, verifier.vcs),
+            layers
+        ) {
             verifier
-                .verify_query(idx, ntt, codeword, layers, &mut advice)
+                .vcs
+                .verify_layer(commitment, layer_depth, layer)
                 .map_err(|e| e.to_string())?;
         }
+
+        // Read the value opened at `idx` from a copy of the proof. verify_query checks these same
+        // bytes against the codeword commitment, so the sampled value is bound to the commitment.
+        let opened = extra_transcript
+            .clone()
+            .decommitment()
+            .read_scalar_slice::<P::Scalar>(1 << fri_params.log_batch_size())
+            .map_err(|e| e.to_string())?;
+        if opened != [value] {
+            return Err(format!(
+                "opened value at index {idx} does not match the sampled value"
+            ));
+        }
+
+        // Create advice reader from extra transcript for query verification
+        let mut advice = extra_transcript.decommitment();
+
+        // Bind the terminal codeword to the terminal round commitment and check it is a codeword
+        verifier
+            .verify_last_oracle(ntt, codeword, &mut advice)
+            .map_err(|e| e.to_string())?;
+
+        // Verify the extra query proof
+        verifier
+            .verify_query(idx, ntt, codeword, layers, &mut advice)
+            .map_err(|e| e.to_string())?;
 
         Ok(())
     }
@@ -1031,16 +1068,89 @@ mod tests {
             evaluation_claim,
             &evaluation_point,
             &fri_params,
-            &ntt,                          // ntt instance
-            Some(0),                       // extra_index - use 0 for testing
-            Some(&terminate_codeword_vec), // terminate_codeword
-            Some(&layers),                 // layers
-            Some(&mut extra_transcript),   // extra query transcript
+            &ntt,                            // ntt instance
+            Some(0),                         // extra_index - use 0 for testing
+            Some(commit_output.codeword[0]), // sampled value at extra_index
+            Some(&terminate_codeword_vec),   // terminate_codeword
+            Some(&layers),                   // layers
+            Some(&mut extra_transcript),     // extra query transcript
         );
         assert!(
             verify_result.is_ok(),
             "Verification failed: {:?}",
             verify_result
+        );
+    }
+
+    #[test]
+    fn test_extra_query_rejects_wrong_value_and_terminal_codeword() {
+        let test_data = create_test_data(1024 * 16);
+        let packed_mle_values = Utils::<B128>::new()
+            .bytes_to_packed_mle(&test_data)
+            .expect("Failed to create packed MLE");
+        let friVail = TestFriVail::new(1, 3, 2, packed_mle_values.packed_mle.log_len(), 3);
+        let (fri_params, ntt) = friVail
+            .initialize_fri_context(packed_mle_values.packed_mle.log_len())
+            .expect("Failed to initialize FRI context");
+        let evaluation_point = friVail
+            .calculate_evaluation_point_random()
+            .expect("Failed to generate evaluation point");
+        let eval_point_eq = eq_ind_partial_eval(&evaluation_point);
+        let evaluation_claim = inner_product_buffers(&packed_mle_values.packed_mle, &eval_point_eq);
+        let commit_output = friVail
+            .commit(
+                packed_mle_values.packed_mle.clone(),
+                fri_params.clone(),
+                &ntt,
+            )
+            .expect("Failed to commit");
+        let (terminate_codeword, query_prover, transcript_bytes) = friVail
+            .prove(
+                packed_mle_values.packed_mle.clone(),
+                &fri_params,
+                &ntt,
+                &commit_output,
+                &evaluation_point,
+            )
+            .expect("Failed to generate proof");
+        let layers = query_prover
+            .vcs_optimal_layers()
+            .expect("Failed to get layers");
+        let terminate_codeword_vec: Vec<_> = terminate_codeword.iter_scalars().collect();
+
+        let sample_index = 5;
+        let sampled_value = commit_output.codeword[sample_index];
+        let mut tampered_terminate_codeword = terminate_codeword_vec.clone();
+        tampered_terminate_codeword[0] += B128::ONE;
+
+        let run = |value: B128, codeword: &[B128]| {
+            let mut verifier_transcript =
+                VerifierTranscript::new(StdChallenger::default(), transcript_bytes.clone());
+            let mut extra_transcript = friVail
+                .open(sample_index, &query_prover)
+                .expect("Failed to generate extra query proof");
+            friVail.verify(
+                &mut verifier_transcript,
+                evaluation_claim,
+                &evaluation_point,
+                &fri_params,
+                &ntt,
+                Some(sample_index),
+                Some(value),
+                Some(codeword),
+                Some(&layers),
+                Some(&mut extra_transcript),
+            )
+        };
+
+        assert!(run(sampled_value, &terminate_codeword_vec).is_ok());
+        assert!(
+            run(sampled_value + B128::ONE, &terminate_codeword_vec).is_err(),
+            "Wrong sampled value must be rejected"
+        );
+        assert!(
+            run(sampled_value, &tampered_terminate_codeword).is_err(),
+            "Terminal codeword not matching its commitment must be rejected"
         );
     }
 
@@ -1091,6 +1201,7 @@ mod tests {
             &evaluation_point,
             &fri_params,
             &ntt, // ntt instance
+            None,
             None,
             None,
             None,

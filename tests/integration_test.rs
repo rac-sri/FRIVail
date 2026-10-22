@@ -404,6 +404,7 @@ fn test_integration_main() {
         &fri_params,
         &ntt,
         Some(0),
+        Some(commit_output.codeword[0]),
         Some(&terminate_codeword_vec),
         Some(&layers),
         Some(&mut extra_transcript),

@@ -43,9 +43,12 @@ pub trait FriVailSampling<
     /// * `fri_params` - FRI protocol parameters
     /// * `ntt` - Number Theoretic Transform instance
     /// * `extra_index` - Optional index for extra query verification
+    /// * `extra_value` - Optional sampled codeword value expected at `extra_index`
     /// * `terminate_codeword` - Optional terminal codeword for verification
     /// * `layers` - Optional Merkle tree layers for verification
     /// * `extra_transcript` - Optional extra transcript for query verification
+    ///
+    /// The extra query arguments must be all `Some` or all `None`.
     ///
     /// # Returns
     /// Ok(()) if verification succeeds
@@ -60,6 +63,7 @@ pub trait FriVailSampling<
         fri_params: &FRIParams<P::Scalar>,
         ntt: &NTT,
         extra_index: Option<usize>,
+        extra_value: Option<P::Scalar>,
         terminate_codeword: Option<&[P::Scalar]>,
         layers: Option<&[Vec<digest::Output<StdDigest>>]>,
         extra_transcript: Option<&mut VerifierTranscript<StdChallenger>>,
